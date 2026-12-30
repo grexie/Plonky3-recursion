@@ -368,6 +368,8 @@ pub struct FriConfigV1 {
     log_final_poly_len: u32,
     max_log_arity: u32,
     num_queries: u32,
+    batch_pow_bits: u32,
+    ood_pow_bits: u32,
     commit_pow_bits: u32,
     query_pow_bits: u32,
     input_cap_height: u32,
@@ -397,6 +399,8 @@ impl FriConfigV1 {
             log_final_poly_len,
             max_log_arity,
             num_queries,
+            batch_pow_bits: 0,
+            ood_pow_bits: 0,
             commit_pow_bits,
             query_pow_bits,
             input_cap_height,
@@ -404,6 +408,24 @@ impl FriConfigV1 {
             num_random_codewords,
             salt_elements,
         }
+    }
+
+    pub const fn with_batch_pow_bits(mut self, batch_pow_bits: u32) -> Self {
+        self.batch_pow_bits = batch_pow_bits;
+        self
+    }
+
+    pub const fn with_ood_pow_bits(mut self, ood_pow_bits: u32) -> Self {
+        self.ood_pow_bits = ood_pow_bits;
+        self
+    }
+
+    pub const fn batch_pow_bits(&self) -> u32 {
+        self.batch_pow_bits
+    }
+
+    pub const fn ood_pow_bits(&self) -> u32 {
+        self.ood_pow_bits
     }
 
     pub const fn suite(&self) -> SuiteIdV1 {
@@ -502,7 +524,7 @@ impl FriConfigV1 {
             log_blowup: self.log_blowup as usize,
             log_final_poly_len: self.log_final_poly_len as usize,
             num_queries: self.num_queries as usize,
-            batch_proof_of_work_bits: 0,
+            batch_proof_of_work_bits: self.batch_pow_bits as usize,
             commit_proof_of_work_bits: self.commit_pow_bits as usize,
             query_proof_of_work_bits: self.query_pow_bits as usize,
             mmcs: (),
@@ -522,6 +544,7 @@ impl FriConfigV1 {
             params.num_queries,
             self.suite.mmcs_permutation(),
         )
+        .and_then(|p| p.try_with_batch_pow_bits(params.batch_proof_of_work_bits))
         .map_err(BuiltinConfigError::RecursiveFri)?;
         Ok(())
     }

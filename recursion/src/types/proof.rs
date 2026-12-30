@@ -32,6 +32,8 @@ pub struct ProofTargets<
     pub opened_values_targets: OpenedValuesTargets<SC>,
     /// PCS opening proof
     pub opening_proof: OpeningProof,
+    /// Out-of-domain proof-of-work witness checked prior to sampling `zeta`
+    pub ood_pow_witness: Target,
     /// Log₂ of the trace domain size
     pub degree_bits: usize,
 }
@@ -59,6 +61,8 @@ pub struct BatchProofTargets<
     /// Each present terminal is a single extension-field value (the sum of that AIR's per-row
     /// rational contributions); the cross-AIR sum is checked to be zero during verification.
     pub lookup_terminals: Vec<Option<Target>>,
+    /// Out-of-domain proof-of-work witness checked prior to sampling `zeta`
+    pub ood_pow_witness: Target,
     /// Log₂ of the trace domain size for all instances in a batch-STARK proof
     pub degree_bits: Vec<usize>,
 }
@@ -266,11 +270,13 @@ impl<
         let commitments_targets = CommitmentTargets::new(circuit, &commitments_no_lookups);
         let opened_values_targets = OpenedValuesTargets::new(circuit, &input.opened_values);
         let opening_proof = OpeningProof::new(circuit, &input.opening_proof);
+        let ood_pow_witness = circuit.alloc_public_input("OOD PoW witness");
 
         Self {
             commitments_targets,
             opened_values_targets,
             opening_proof,
+            ood_pow_witness,
             degree_bits: input.degree_bits,
         }
     }
@@ -281,7 +287,7 @@ impl<
             opened_values,
             opening_proof,
             degree_bits: _,
-            ood_pow_witness: _,
+            ood_pow_witness,
         } = input;
 
         let commitments_no_lookups = BatchCommitments {
@@ -294,6 +300,7 @@ impl<
             .into_iter()
             .chain(OpenedValuesTargets::<SC>::get_values(opened_values))
             .chain(OpeningProof::get_values(opening_proof))
+            .chain(core::iter::once(SC::Challenge::from(*ood_pow_witness)))
             .collect()
     }
 
@@ -343,6 +350,7 @@ impl<
                     .map(|_| circuit.alloc_public_input("lookup terminal"))
             })
             .collect::<Vec<_>>();
+        let ood_pow_witness = circuit.alloc_public_input("OOD PoW witness");
 
         for instance in &opened_values_targets.instances {
             aggregated_trace_local.extend(&instance.opened_values_no_lookups.trace_local_targets);
@@ -396,6 +404,7 @@ impl<
             flattened_opened_values_targets,
             opening_proof,
             lookup_terminals,
+            ood_pow_witness,
             degree_bits: input.degree_bits.clone(),
         }
     }
@@ -408,13 +417,14 @@ impl<
             lookup_terminals,
             degree_bits: _,
             lookup_pow_witness: _,
-            ood_pow_witness: _,
+            ood_pow_witness,
         } = input;
 
         CommitmentTargets::<SC::Challenge, Comm>::get_values(commitments)
             .into_iter()
             .chain(OpeningProof::get_values(opening_proof))
             .chain(lookup_terminals.iter().flatten().map(|t| t.0))
+            .chain(core::iter::once(SC::Challenge::from(*ood_pow_witness)))
             .collect()
     }
 

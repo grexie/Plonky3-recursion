@@ -239,6 +239,7 @@ where
             },
         opened_values_targets,
         opening_proof,
+        ood_pow_witness: _,
         degree_bits,
     } = proof_targets;
 
@@ -305,11 +306,10 @@ where
         .map(|domain| pcs.natural_domain_for_degree(pcs.size(domain) << (config.is_zk())))
         .collect_vec();
 
-    // The recursive verifier replays no out-of-domain grind, so it only accepts the zero
-    // difficulty, at which the native transcript absorbs nothing for that phase.
-    if config.ood_proof_of_work_bits() != 0 {
+    // Validate OOD proof-of-work difficulty fits within the base field width.
+    if config.ood_proof_of_work_bits() >= usize::BITS as usize {
         return Err(VerificationError::InvalidProofShape(
-            "recursive uni-STARK verification requires zero OOD proof of work".to_string(),
+            "recursive uni-STARK OOD proof of work exceeds machine word".to_string(),
         ));
     }
 
@@ -599,6 +599,7 @@ where
         preprocessed_width,
         preprocessed_commit,
         trace_domain_generator,
+        ood_pow_bits: config.ood_proof_of_work_bits(),
     };
 
     // Allocate base STARK challenges (alpha, zeta, zeta_next) using Fiat-Shamir
@@ -608,7 +609,7 @@ where
         proof_targets,
         public_values,
         &challenge_params,
-    );
+    )?;
 
     let opened_values_no_lookups = OpenedValuesTargetsWithLookups {
         opened_values_no_lookups: proof_targets.opened_values_targets.clone(),

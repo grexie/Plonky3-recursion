@@ -215,11 +215,9 @@ fn num_queries_from_counts(from_rounds: Option<usize>, from_batches: Option<usiz
 }
 
 /// The domain-separator seed of the native FRI PCS transcript for a set of claims.
-///
-/// The recursive verifier only accepts a zero batch-phase difficulty (see
-/// [`NativeFriParams`]), so the shape binds zero batch PoW bits.
 pub(crate) fn fri_pcs_transcript_seed<F, EF>(
     claimed_evaluation_counts: Vec<Vec<Vec<usize>>>,
+    batch_pow_bits: usize,
 ) -> Vec<F>
 where
     F: PrimeField64,
@@ -228,7 +226,7 @@ where
     domain_separator_seed(
         &p3_fri::PcsShape {
             claimed_evaluation_counts,
-            batch_pow_bits: 0,
+            batch_pow_bits,
         }
         .domain_separator::<F, EF>(),
     )
@@ -293,6 +291,7 @@ pub struct FriProofTargets<
     InputProof: Recursive<EF>,
     Witness: Recursive<EF>,
 > {
+    pub batch_pow_witness: Witness,
     pub commit_phase_commits: Vec<RecMmcs::Commitment>,
     pub commit_pow_witnesses: Vec<Witness>,
     pub query_proofs: Vec<QueryProofTargets<F, EF, InputProof, RecMmcs>>,
@@ -338,6 +337,7 @@ where
     type Input = FriProof<EF, RecMmcs::Input, Witness::Input, InputProof::MultiOpenings>;
 
     fn new(circuit: &mut CircuitBuilder<EF>, input: &Self::Input) -> Self {
+        let batch_pow_witness = Witness::new(circuit, &input.batch_pow_witness);
         let commit_phase_commits = input
             .commit_phase_commits
             .iter()
@@ -371,6 +371,7 @@ where
             .collect();
 
         Self {
+            batch_pow_witness,
             commit_phase_commits,
             commit_pow_witnesses,
             query_proofs,
@@ -382,7 +383,7 @@ where
 
     fn get_values(input: &Self::Input) -> Vec<EF> {
         let FriProof {
-            batch_pow_witness: _,
+            batch_pow_witness,
             commit_phase_commits,
             commit_pow_witnesses,
             input_openings,
@@ -391,9 +392,13 @@ where
             query_pow_witness,
         } = input;
 
-        commit_phase_commits
-            .iter()
-            .flat_map(|c| RecMmcs::Commitment::get_values(c))
+        Witness::get_values(batch_pow_witness)
+            .into_iter()
+            .chain(
+                commit_phase_commits
+                    .iter()
+                    .flat_map(|c| RecMmcs::Commitment::get_values(c)),
+            )
             .chain(
                 commit_pow_witnesses
                     .iter()
@@ -447,7 +452,7 @@ where
 
     fn input_shape(input: &Self::Input) -> Result<Self::Shape, VerificationError> {
         let FriProof {
-            batch_pow_witness: _,
+            batch_pow_witness,
             commit_phase_commits,
             commit_pow_witnesses,
             input_openings,
@@ -484,6 +489,7 @@ where
         }
 
         Ok(FriShape {
+            batch_pow_witness: Witness::input_shape(batch_pow_witness)?,
             commit_phase_commits: commit_phase_commits
                 .iter()
                 .map(RecMmcs::Commitment::input_shape)
@@ -2053,14 +2059,17 @@ where
     type VerifierParams = FriVerifierParams;
 
     fn claims_transcript_seed(
-        _params: &Self::VerifierParams,
+        params: &Self::VerifierParams,
         claimed_evaluation_counts: Vec<Vec<Vec<usize>>>,
     ) -> Vec<Val<SC>>
     where
         Val<SC>: PrimeField64,
         SC::Challenge: ExtensionField<Val<SC>>,
     {
-        fri_pcs_transcript_seed::<Val<SC>, SC::Challenge>(claimed_evaluation_counts)
+        fri_pcs_transcript_seed::<Val<SC>, SC::Challenge>(
+            claimed_evaluation_counts,
+            params.batch_pow_bits(),
+        )
     }
     type RecursiveProof = RecursiveFriProof<
         SC,
@@ -2092,8 +2101,12 @@ where
         // For batch-STARK, the caller must observe in per-instance order to match native.
         // For single-STARK, the caller can use opened_values.observe() directly.
 
-        // Sample FRI alpha (for batch opening reduction) - extension field. The batch phase
-        // grinds nothing: the recursive verifier only accepts a zero batch difficulty.
+        // Check batch-phase PoW witness (no-op when `batch_pow_bits == 0`), then sample FRI alpha.
+        challenger.check_pow_witness(
+            circuit,
+            params.batch_pow_bits(),
+            fri_proof.batch_pow_witness.witness,
+        )?;
         let fri_alpha = challenger.sample_ext(circuit);
 
         // The low-degree test opens its own transcript with a seed bound to its shape.
@@ -2568,14 +2581,17 @@ where
     type VerifierParams = FriVerifierParams;
 
     fn claims_transcript_seed(
-        _params: &Self::VerifierParams,
+        params: &Self::VerifierParams,
         claimed_evaluation_counts: Vec<Vec<Vec<usize>>>,
     ) -> Vec<Val<SC>>
     where
         Val<SC>: PrimeField64,
         SC::Challenge: ExtensionField<Val<SC>>,
     {
-        fri_pcs_transcript_seed::<Val<SC>, SC::Challenge>(claimed_evaluation_counts)
+        fri_pcs_transcript_seed::<Val<SC>, SC::Challenge>(
+            claimed_evaluation_counts,
+            params.batch_pow_bits(),
+        )
     }
     type RecursiveProof = RecursiveHidingFriProof<
         SC,
@@ -2600,6 +2616,11 @@ where
     {
         let fri_proof = &proof_targets.inner_proof;
 
+        challenger.check_pow_witness(
+            circuit,
+            params.batch_pow_bits(),
+            fri_proof.batch_pow_witness.witness,
+        )?;
         let fri_alpha = challenger.sample_ext(circuit);
         challenger.observe_seed(
             circuit,
@@ -3274,17 +3295,17 @@ mod prepared_shape_tests {
 
         let ordinary_counts = checked_flat_value_totals::<Challenge>(56, 80, 0, 24, 3, 1).unwrap();
         assert_eq!(ordinary_counts.private_values(), 136);
-        assert_eq!(ordinary_counts.public_values(), 29);
+        assert_eq!(ordinary_counts.public_values(), 30);
         let hiding_counts = checked_flat_value_totals::<Challenge>(176, 128, 6, 24, 3, 1).unwrap();
         assert_eq!(hiding_counts.private_values(), 310);
-        assert_eq!(hiding_counts.public_values(), 29);
+        assert_eq!(hiding_counts.public_values(), 30);
         assert!(checked_flat_value_totals::<Challenge>(usize::MAX, 1, 0, 0, 0, 0).is_err());
         let q_limit = isize::MAX as usize / core::mem::size_of::<Challenge>();
         assert!(checked_flat_value_totals::<Challenge>(q_limit, 0, 0, 0, 0, 0).is_ok());
         assert!(checked_flat_value_totals::<Challenge>(q_limit + 1, 0, 0, 0, 0, 0).is_err());
         let public_limit = isize::MAX as usize / core::mem::size_of::<Challenge>();
-        assert!(checked_flat_value_totals::<Challenge>(0, 0, 0, public_limit - 3, 1, 1,).is_ok());
-        assert!(checked_flat_value_totals::<Challenge>(0, 0, 0, public_limit - 2, 1, 1,).is_err());
+        assert!(checked_flat_value_totals::<Challenge>(0, 0, 0, public_limit - 4, 1, 1,).is_ok());
+        assert!(checked_flat_value_totals::<Challenge>(0, 0, 0, public_limit - 3, 1, 1,).is_err());
 
         let tail_overflow = checked_flat_value_totals::<Challenge>(1, 0, usize::MAX, 0, 0, 0)
             .expect_err("late hiding-tail addition must reject");
@@ -3314,12 +3335,12 @@ mod prepared_shape_tests {
             VerificationError::InvalidProofShape(message)
                 if message.contains("public final polynomial length overflows")
         ));
-        let query_overflow = checked_flat_value_totals::<Challenge>(0, 0, 0, 0, 1, usize::MAX - 1)
+        let query_overflow = checked_flat_value_totals::<Challenge>(0, 0, 0, 0, 1, usize::MAX - 2)
             .expect_err("query witness addition must reject");
         assert!(matches!(
             query_overflow,
             VerificationError::InvalidProofShape(message)
-                if message.contains("public query witness length overflows")
+                if message.contains("public batch and query witnesses length overflows")
         ));
         assert!(checked_cap_public_values_len::<Challenge>(2, 4,).is_ok());
         assert!(checked_cap_public_values_len::<Challenge>(q_limit / 4 + 1, 4,).is_err());
@@ -3443,7 +3464,7 @@ mod prepared_shape_tests {
         )
         .expect("ordinary counted collector accepts the fixture");
         assert_eq!(counts.private_values(), 136);
-        assert_eq!(counts.public_values(), 29);
+        assert_eq!(counts.public_values(), 30);
         assert!(<OpeningTargets as CheckedRecursive<Challenge>>::validate_input(&baseline).is_ok());
         let old = <OpeningTargets as CheckedFriOpening<
             Challenge,
@@ -3457,7 +3478,7 @@ mod prepared_shape_tests {
         )
         .expect("baseline fixture is fresh-valid");
         assert_eq!(OpeningTargets::get_private_values(&baseline).len(), 136);
-        assert_eq!(OpeningTargets::get_values(&baseline).len(), 29);
+        assert_eq!(OpeningTargets::get_values(&baseline).len(), 30);
 
         let assert_rejected = |proof: &Opening,
                                candidate_layout: FriOpeningLayout<'_>,
@@ -3881,7 +3902,7 @@ mod prepared_shape_tests {
         )
         .expect("hiding counted collector accepts the fixture");
         assert_eq!(counts.private_values(), 310);
-        assert_eq!(counts.public_values(), 29);
+        assert_eq!(counts.public_values(), 30);
         assert!(
             <HidingOpeningTargets as CheckedRecursive<Challenge>>::validate_input(&baseline)
                 .is_ok()
@@ -3901,7 +3922,7 @@ mod prepared_shape_tests {
             HidingOpeningTargets::get_private_values(&baseline).len(),
             310
         );
-        assert_eq!(HidingOpeningTargets::get_values(&baseline).len(), 29);
+        assert_eq!(HidingOpeningTargets::get_values(&baseline).len(), 30);
 
         let assert_tail_rejected = |candidate: &HidingOpening| {
             assert!(
@@ -5141,7 +5162,7 @@ mod prepared_shape_tests {
             max_matrix_width: 2,
             max_final_poly_evaluations: 1,
             max_cap_roots: 1,
-            max_total_scalar_elements: 17,
+            max_total_scalar_elements: 18,
             max_compressed_frontier_hashes: 5,
             ..VerifierLimits::default()
         };
@@ -5156,7 +5177,7 @@ mod prepared_shape_tests {
         assert_eq!(usage.cap_roots, 1);
         assert_eq!(usage.final_poly_evaluations, 1);
         assert_eq!(usage.compressed_frontier_hashes, 5);
-        assert_eq!(usage.scalar_elements, 17);
+        assert_eq!(usage.scalar_elements, 18);
 
         for (limits, component) in [
             (
@@ -5210,7 +5231,7 @@ mod prepared_shape_tests {
             ),
             (
                 VerifierLimits {
-                    max_total_scalar_elements: 16,
+                    max_total_scalar_elements: 17,
                     ..exact
                 },
                 "scalar elements",
@@ -5301,7 +5322,7 @@ mod prepared_shape_tests {
         proof.1.commit_phase_openings[0].opening_proof.1 = frontier(3);
         let exact = VerifierLimits {
             max_matrix_width: 4,
-            max_total_scalar_elements: 26,
+            max_total_scalar_elements: 27,
             max_compressed_frontier_hashes: 5,
             ..VerifierLimits::default()
         };
@@ -5310,13 +5331,13 @@ mod prepared_shape_tests {
             <RecHidingMmcs as RecursiveMmcs<F, Challenge>>::Commitment,
         >>::check_fri_resources(&proof, &exact)
         .expect("hiding proof is accepted at its literal resource boundaries");
-        assert_eq!(usage.scalar_elements, 26);
+        assert_eq!(usage.scalar_elements, 27);
         assert_eq!(usage.compressed_frontier_hashes, 5);
 
         for (limits, component) in [
             (
                 VerifierLimits {
-                    max_total_scalar_elements: 25,
+                    max_total_scalar_elements: 26,
                     ..exact
                 },
                 "scalar elements",

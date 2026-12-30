@@ -33,6 +33,8 @@ pub(crate) struct StarkChallengeParams<'a, SC: StarkGenericConfig, Comm> {
     pub preprocessed_commit: &'a Option<Comm>,
     /// Generator of the init trace domain (for computing zeta_next = zeta * generator)
     pub trace_domain_generator: SC::Challenge,
+    /// Out-of-domain proof-of-work difficulty in bits checked before sampling `zeta`
+    pub ood_pow_bits: usize,
 }
 
 impl StarkChallenges {
@@ -60,13 +62,13 @@ impl StarkChallenges {
     ///
     /// # Returns
     /// The three base STARK challenges
-    pub(crate) fn allocate<SC, Comm, OpeningProof>(
+        pub(crate) fn allocate<SC, Comm, OpeningProof>(
         circuit: &mut CircuitBuilder<SC::Challenge>,
         challenger: &mut impl RecursiveChallenger<Val<SC>, SC::Challenge>,
         proof_targets: &ProofTargets<SC, Comm, OpeningProof>,
         public_values: &[Target],
         params: &StarkChallengeParams<'_, SC, Comm>,
-    ) -> Self
+    ) -> Result<Self, p3_circuit::CircuitBuilderError>
     where
         SC: StarkGenericConfig,
         Val<SC>: PrimeField64,
@@ -120,8 +122,8 @@ impl StarkChallenges {
             challenger.observe_slice(circuit, &random_comm);
         }
 
-        // 10. Sample zeta (extension field element). The out-of-domain phase grinds nothing:
-        //     the recursive verifier only accepts a zero OOD difficulty.
+        // 10. Check optional out-of-domain PoW witness, then sample zeta (extension field element).
+        challenger.check_pow_witness(circuit, params.ood_pow_bits, proof_targets.ood_pow_witness)?;
         let zeta = challenger.sample_ext(circuit);
 
         // 11. Compute zeta_next = zeta * trace_domain_generator (NOT sampled!)
@@ -129,11 +131,11 @@ impl StarkChallenges {
         let generator_const = circuit.define_const(params.trace_domain_generator);
         let zeta_next = circuit.mul(zeta, generator_const);
 
-        Self {
+        Ok(Self {
             alpha,
             zeta,
             zeta_next,
-        }
+        })
     }
 
     /// Convert to flat vector: [alpha, zeta, zeta_next]

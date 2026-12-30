@@ -945,6 +945,7 @@ where
         opened_values_targets,
         opening_proof,
         lookup_terminals,
+        ood_pow_witness: _,
         degree_bits,
     } = proof_targets;
     let instances = &opened_values_targets.instances;
@@ -1193,12 +1194,10 @@ where
         Some(CommitmentRole::Trace)
     );
 
-    // The recursive verifier replays no lookup or out-of-domain grind, so it only accepts the
-    // zero difficulty, at which the native transcript absorbs nothing for either phase.
-    if config.lookup_proof_of_work_bits() != 0 || config.ood_proof_of_work_bits() != 0 {
+    // The recursive verifier replays optional OOD grinding; lookup grinding remains zero.
+    if config.lookup_proof_of_work_bits() != 0 {
         return Err(VerificationError::InvalidProofShape(
-            "recursive batch-STARK verification requires zero lookup and OOD proof of work"
-                .to_string(),
+            "recursive batch-STARK verification requires zero lookup proof of work".to_string(),
         ));
     }
 
@@ -1276,7 +1275,12 @@ where
     if let Some(random_commit) = &commitments_targets.random_commit {
         challenger.observe_slice(circuit, &random_commit.to_observation_targets());
     }
-    // Sample zeta challenge (extension field element)
+    // Check optional out-of-domain PoW witness, then sample zeta challenge (extension field element)
+    challenger.check_pow_witness(
+        circuit,
+        config.ood_proof_of_work_bits(),
+        proof_targets.ood_pow_witness,
+    )?;
     let zeta = challenger.sample_ext(circuit);
 
     // Build per-instance domains.
@@ -2677,7 +2681,7 @@ mod create_alu_air_tests {
             .collect::<Vec<_>>();
         let claims = collect_opened_values_circuit::<Config>(&target_instances, &[], &layout);
         let seed =
-            crate::pcs::fri::fri_pcs_transcript_seed::<F, EF>(claimed_evaluation_counts(&claims));
+            crate::pcs::fri::fri_pcs_transcript_seed::<F, EF>(claimed_evaluation_counts(&claims), 0);
         observe_claims_circuit::<Config, Poseidon2Config, WIDTH, RATE>(
             &mut circuit,
             &mut circuit_challenger,

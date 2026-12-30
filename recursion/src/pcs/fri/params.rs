@@ -60,6 +60,7 @@ pub struct NativeFriParams {
     log_final_poly_len: usize,
     max_log_arity: usize,
     num_queries: usize,
+    batch_pow_bits: usize,
     commit_pow_bits: usize,
     query_pow_bits: usize,
 }
@@ -81,13 +82,6 @@ impl NativeFriParams {
         if params.log_blowup == 0 {
             return Err(FriInputError::ZeroBlowup);
         }
-        // The recursive FRI verifier replays no batch-phase grind, so it only accepts the zero
-        // difficulty, at which the native transcript absorbs nothing for that phase.
-        if params.batch_proof_of_work_bits != 0 {
-            return Err(FriInputError::UnsupportedBatchPow {
-                bits: params.batch_proof_of_work_bits,
-            });
-        }
         for (name, value) in [
             ("log_blowup", params.log_blowup),
             ("log_final_poly_len", params.log_final_poly_len),
@@ -98,6 +92,7 @@ impl NativeFriParams {
             }
         }
         for (name, bits) in [
+            ("batch", params.batch_proof_of_work_bits),
             ("commit", params.commit_proof_of_work_bits),
             ("query", params.query_proof_of_work_bits),
         ] {
@@ -114,6 +109,7 @@ impl NativeFriParams {
             log_final_poly_len: params.log_final_poly_len,
             max_log_arity: params.max_log_arity,
             num_queries: params.num_queries,
+            batch_pow_bits: params.batch_proof_of_work_bits,
             commit_pow_bits: params.commit_proof_of_work_bits,
             query_pow_bits: params.query_proof_of_work_bits,
         };
@@ -135,6 +131,10 @@ impl NativeFriParams {
 
     pub const fn num_queries(&self) -> usize {
         self.num_queries
+    }
+
+    pub const fn batch_pow_bits(&self) -> usize {
+        self.batch_pow_bits
     }
 
     pub const fn commit_pow_bits(&self) -> usize {
@@ -175,6 +175,7 @@ impl NativeFriParams {
             return Err(FriInputError::MaxArityExceedsTwoAdicity);
         }
         for (name, bits) in [
+            ("batch", self.batch_pow_bits),
             ("commit", self.commit_pow_bits),
             ("query", self.query_pow_bits),
         ] {
@@ -200,6 +201,11 @@ impl NativeFriParams {
                 recursive.log_final_poly_len,
             ),
             ("max_log_arity", self.max_log_arity, recursive.max_log_arity),
+            (
+                "batch_pow_bits",
+                self.batch_pow_bits,
+                recursive.batch_pow_bits,
+            ),
             (
                 "commit_pow_bits",
                 self.commit_pow_bits,
@@ -257,6 +263,8 @@ pub struct FriVerifierParams {
     /// Since Plonky3 0.8 the fold schedule is derived from this cap and the input heights, and
     /// the cap is bound into the FRI transcript's domain separator.
     max_log_arity: usize,
+    /// Number of batch-phase proof-of-work bits required before sampling FRI `alpha`
+    batch_pow_bits: usize,
     /// Number of commit-phase proof-of-work bits required
     commit_pow_bits: usize,
     /// Number of query proof-of-work bits required
@@ -314,11 +322,32 @@ impl FriVerifierParams {
             log_blowup,
             log_final_poly_len,
             max_log_arity,
+            batch_pow_bits: 0,
             commit_pow_bits,
             query_pow_bits,
             num_queries,
             permutation_config: permutation_config.into(),
         })
+    }
+
+    /// Sets the batch-phase proof-of-work bits required before sampling FRI `alpha`.
+    pub fn try_with_batch_pow_bits(
+        mut self,
+        batch_pow_bits: usize,
+    ) -> Result<Self, FriVerifierParamsError> {
+        if batch_pow_bits >= usize::BITS as usize || u32::try_from(batch_pow_bits).is_err() {
+            return Err(FriVerifierParamsError::LogNotRepresentable {
+                name: "batch_pow_bits",
+            });
+        }
+        self.batch_pow_bits = batch_pow_bits;
+        Ok(self)
+    }
+
+    /// Infallible builder wrapper around [`Self::try_with_batch_pow_bits`].
+    pub fn with_batch_pow_bits(self, batch_pow_bits: usize) -> Self {
+        self.try_with_batch_pow_bits(batch_pow_bits)
+            .expect("invalid FRI batch_pow_bits")
     }
 
     /// Compatibility constructor for existing callers. New fallible callers
@@ -352,6 +381,9 @@ impl FriVerifierParams {
     }
     pub const fn max_log_arity(&self) -> usize {
         self.max_log_arity
+    }
+    pub const fn batch_pow_bits(&self) -> usize {
+        self.batch_pow_bits
     }
     pub const fn commit_pow_bits(&self) -> usize {
         self.commit_pow_bits
@@ -526,6 +558,7 @@ mod tests {
             log_final_poly_len: 0,
             max_log_arity: 1,
             num_queries: 1,
+            batch_pow_bits: 0,
             commit_pow_bits: 0,
             query_pow_bits: 0,
         };
@@ -538,6 +571,7 @@ mod tests {
             log_final_poly_len: 1,
             max_log_arity: 1,
             num_queries: 1,
+            batch_pow_bits: 0,
             commit_pow_bits: 0,
             query_pow_bits: 0,
         };
@@ -562,6 +596,28 @@ mod tests {
         assert_eq!(
             snapshot.validate_field::<BabyBear>(),
             Err(FriInputError::HeightExceedsTwoAdicity)
+        );
+    }
+
+    #[test]
+    fn native_snapshot_supports_and_validates_batch_pow_bits() {
+        let mut p = native(4, 5, 2, 48, 14, 18);
+        p.batch_proof_of_work_bits = 20;
+        let snap = NativeFriParams::try_from_native::<BabyBear, _>(&p).unwrap();
+        assert_eq!(snap.batch_pow_bits(), 20);
+        let rec_ok = FriVerifierParams::with_mmcs(4, 5, 2, 14, 18, 48, p2()).with_batch_pow_bits(20);
+        assert!(snap.validate_recursive(&rec_ok).is_ok());
+        let rec_bad = FriVerifierParams::with_mmcs(4, 5, 2, 14, 18, 48, p2()).with_batch_pow_bits(16);
+        assert_eq!(
+            snap.validate_recursive(&rec_bad),
+            Err(FriInputError::ScalarMismatch {
+                name: "batch_pow_bits"
+            })
+        );
+        p.batch_proof_of_work_bits = 31;
+        assert_eq!(
+            NativeFriParams::try_from_native::<BabyBear, _>(&p),
+            Err(FriInputError::PowBitsOutOfRange { name: "batch" })
         );
     }
 }

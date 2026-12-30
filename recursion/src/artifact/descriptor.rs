@@ -1022,7 +1022,12 @@ pub(crate) fn write_config(
 ) -> Result<(), ArtifactError> {
     match descriptor {
         BuiltinConfigDescriptorV1::Fri(config) => {
-            writer.write_u8(0)?;
+            let tag = if config.batch_pow_bits() > 0 || config.ood_pow_bits() > 0 {
+                2u8
+            } else {
+                0u8
+            };
+            writer.write_u8(tag)?;
             writer.write_u16(config.suite().as_u16())?;
             writer.write_u32(config.log_blowup())?;
             writer.write_u32(config.log_final_poly_len())?;
@@ -1033,7 +1038,12 @@ pub(crate) fn write_config(
             writer.write_u32(config.input_cap_height())?;
             writer.write_u32(config.commit_cap_height())?;
             writer.write_u32(config.num_random_codewords())?;
-            writer.write_u32(config.salt_elements())
+            writer.write_u32(config.salt_elements())?;
+            if tag == 2 {
+                writer.write_u32(config.batch_pow_bits())?;
+                writer.write_u32(config.ood_pow_bits())?;
+            }
+            Ok(())
         }
         BuiltinConfigDescriptorV1::Whir(config) => {
             writer.write_u8(1)?;
@@ -1072,19 +1082,30 @@ pub(crate) fn read_config(
         return Err(ArtifactError::NonCanonicalMetadata);
     }
     let descriptor = match tag {
-        0 => BuiltinConfigDescriptorV1::Fri(FriConfigV1::new(
-            expected_suite,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-            reader.read_u32()?,
-        )),
+        0 | 2 => {
+            let mut cfg = FriConfigV1::new(
+                expected_suite,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+                reader.read_u32()?,
+            );
+            if tag == 2 {
+                let bp = reader.read_u32()?;
+                let op = reader.read_u32()?;
+                if bp == 0 && op == 0 {
+                    return Err(ArtifactError::NonCanonicalMetadata);
+                }
+                cfg = cfg.with_batch_pow_bits(bp).with_ood_pow_bits(op);
+            }
+            BuiltinConfigDescriptorV1::Fri(cfg)
+        }
         1 => {
             let starting_log_inv_rate = reader.read_u32()?;
             let round_log_inv_rates = match reader.read_u8()? {

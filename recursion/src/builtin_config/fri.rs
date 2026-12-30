@@ -157,6 +157,14 @@ impl<SC: StarkGenericConfig> StarkGenericConfig for BuiltinFriConfig<SC> {
     fn initialise_challenger(&self) -> Self::Challenger {
         self.config.initialise_challenger()
     }
+
+    fn ood_proof_of_work_bits(&self) -> usize {
+        self.config.ood_proof_of_work_bits()
+    }
+
+    fn lookup_proof_of_work_bits(&self) -> usize {
+        self.config.lookup_proof_of_work_bits()
+    }
 }
 
 fn checked_parameters<M>(
@@ -177,7 +185,7 @@ fn checked_parameters<M>(
         log_blowup: descriptor.log_blowup() as usize,
         log_final_poly_len: descriptor.log_final_poly_len() as usize,
         num_queries: descriptor.num_queries() as usize,
-        batch_proof_of_work_bits: 0,
+        batch_proof_of_work_bits: descriptor.batch_pow_bits() as usize,
         commit_proof_of_work_bits: descriptor.commit_pow_bits() as usize,
         query_proof_of_work_bits: descriptor.query_pow_bits() as usize,
         mmcs,
@@ -201,6 +209,7 @@ fn checked_parameters<M>(
         params.num_queries,
         expected.mmcs_permutation(),
     )
+    .and_then(|p| p.try_with_batch_pow_bits(params.batch_proof_of_work_bits))
     .map_err(BuiltinConfigError::RecursiveFri)?;
     Ok((params, native, recursive))
 }
@@ -292,7 +301,8 @@ macro_rules! ordinary_factory {
             let (fri_params, native, recursive) =
                 checked_parameters(descriptor, limits, $suite, ExtensionMmcs::new(commit_mmcs))?;
             let pcs = TwoAdicFriPcs::new(Radix2DitParallel::default(), input_mmcs, fri_params);
-            let config = StarkConfig::new(pcs, DuplexChallenger::new($challenger_expr));
+            let config = StarkConfig::new(pcs, DuplexChallenger::new($challenger_expr))
+                .with_ood_proof_of_work_bits(descriptor.ood_pow_bits() as usize);
             Ok(BuiltinFriConfig::new(
                 config,
                 *descriptor,
