@@ -370,6 +370,7 @@ pub struct FriConfigV1 {
     num_queries: u32,
     batch_pow_bits: u32,
     ood_pow_bits: u32,
+    lookup_pow_bits: u8,
     commit_pow_bits: u32,
     query_pow_bits: u32,
     input_cap_height: u32,
@@ -401,6 +402,7 @@ impl FriConfigV1 {
             num_queries,
             batch_pow_bits: 0,
             ood_pow_bits: 0,
+            lookup_pow_bits: 0,
             commit_pow_bits,
             query_pow_bits,
             input_cap_height,
@@ -420,12 +422,21 @@ impl FriConfigV1 {
         self
     }
 
+    pub const fn with_lookup_pow_bits(mut self, lookup_pow_bits: u8) -> Self {
+        self.lookup_pow_bits = lookup_pow_bits;
+        self
+    }
+
     pub const fn batch_pow_bits(&self) -> u32 {
         self.batch_pow_bits
     }
 
     pub const fn ood_pow_bits(&self) -> u32 {
         self.ood_pow_bits
+    }
+
+    pub const fn lookup_pow_bits(&self) -> u8 {
+        self.lookup_pow_bits
     }
 
     pub const fn suite(&self) -> SuiteIdV1 {
@@ -518,6 +529,39 @@ impl FriConfigV1 {
             self.num_random_codewords as usize,
             limits.max_matrix_width,
         )?;
+
+        let (field_order, field_bits) = match spec.field {
+            FieldFamilyV1::BabyBear => (BabyBear::ORDER_U64, <BabyBear as p3_field::Field>::bits()),
+            FieldFamilyV1::KoalaBear => {
+                (KoalaBear::ORDER_U64, <KoalaBear as p3_field::Field>::bits())
+            }
+            FieldFamilyV1::Goldilocks => (
+                Goldilocks::ORDER_U64,
+                <Goldilocks as p3_field::Field>::bits(),
+            ),
+        };
+        if (self.ood_pow_bits as usize) >= field_bits
+            || (self.ood_pow_bits as usize) >= usize::BITS as usize
+            || 1u64
+                .checked_shl(self.ood_pow_bits)
+                .is_none_or(|range| range >= field_order)
+        {
+            return Err(BuiltinConfigError::InvalidParameter {
+                component: "ood_pow_bits",
+                value: self.ood_pow_bits,
+            });
+        }
+        if usize::from(self.lookup_pow_bits) >= field_bits
+            || usize::from(self.lookup_pow_bits) >= usize::BITS as usize
+            || 1u64
+                .checked_shl(u32::from(self.lookup_pow_bits))
+                .is_none_or(|range| range >= field_order)
+        {
+            return Err(BuiltinConfigError::InvalidParameter {
+                component: "lookup_pow_bits",
+                value: u32::from(self.lookup_pow_bits),
+            });
+        }
 
         let params = FriParameters {
             max_log_arity: self.max_log_arity as usize,

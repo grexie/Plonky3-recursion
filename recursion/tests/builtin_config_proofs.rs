@@ -338,3 +338,119 @@ fn whir_factories_prove_and_check_both_registered_fields() {
     let config = koala_bear_d4_poseidon2_whir(&descriptor, &limits).unwrap();
     prove_and_check!(KoalaBear, config, 64);
 }
+
+#[test]
+fn all_hiding_suites_enforce_ood_pow_bits_and_reject_mutated_witness() {
+    use p3_uni_stark::StarkGenericConfig;
+    let limits = VerifierLimits::default();
+    macro_rules! check_random_codeword {
+        ($field:ty, $factory:ident, $suite:ident) => {{
+            let descriptor = fri_descriptor(SuiteIdV1::$suite).with_ood_pow_bits(12);
+            let proving_config = $factory(
+                &descriptor,
+                &limits,
+                CountingRng::new(11, Arc::new(AtomicUsize::new(0))),
+            )
+            .unwrap();
+            assert_eq!(proving_config.ood_proof_of_work_bits(), 12);
+
+            let air = FibonacciAir {};
+            let trace = generate_trace_rows::<$field>(0, 1, 32);
+            let public_values = [
+                <$field>::ZERO,
+                <$field>::ONE,
+                fibonacci_output::<$field>(32),
+            ];
+            let proof = prove(&proving_config, &air, trace, &public_values).unwrap();
+
+            let verifying_config = $factory(
+                &descriptor,
+                &limits,
+                CountingRng::new(99, Arc::new(AtomicUsize::new(0))),
+            )
+            .unwrap();
+            assert_eq!(verifying_config.ood_proof_of_work_bits(), 12);
+            verify(&verifying_config, &air, &proof, &public_values)
+                .expect("valid hiding proof with 12-bit OOD PoW must verify");
+
+            let mut mutated = proof;
+            mutated.ood_pow_witness += <$field>::ONE;
+            assert!(
+                verify(&verifying_config, &air, &mutated, &public_values).is_err(),
+                "mutated ood_pow_witness must be rejected"
+            );
+        }};
+    }
+
+    check_random_codeword!(
+        BabyBear,
+        baby_bear_d4_poseidon2_random_codeword,
+        BabyBearD4Poseidon2RandomCodewordFri
+    );
+    check_random_codeword!(
+        BabyBear,
+        baby_bear_d4_poseidon1_random_codeword,
+        BabyBearD4Poseidon1RandomCodewordFri
+    );
+    check_random_codeword!(
+        KoalaBear,
+        koala_bear_d4_poseidon2_random_codeword,
+        KoalaBearD4Poseidon2RandomCodewordFri
+    );
+    check_random_codeword!(
+        KoalaBear,
+        koala_bear_d4_poseidon1_random_codeword,
+        KoalaBearD4Poseidon1RandomCodewordFri
+    );
+    check_random_codeword!(
+        Goldilocks,
+        goldilocks_d2_poseidon2_random_codeword,
+        GoldilocksD2Poseidon2RandomCodewordFri
+    );
+    check_random_codeword!(
+        Goldilocks,
+        goldilocks_d2_poseidon1_random_codeword,
+        GoldilocksD2Poseidon1RandomCodewordFri
+    );
+
+    // Salted KoalaBear D4 Poseidon2 hiding suite
+    let salted_descriptor =
+        fri_descriptor(SuiteIdV1::KoalaBearD4Poseidon2SaltedFri).with_ood_pow_bits(12);
+    let salted_proving = koala_bear_d4_poseidon2_salted(
+        &salted_descriptor,
+        &limits,
+        CountingRng::new(21, Arc::new(AtomicUsize::new(0))),
+        CountingRng::new(22, Arc::new(AtomicUsize::new(0))),
+        CountingRng::new(23, Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    assert_eq!(salted_proving.ood_proof_of_work_bits(), 12);
+
+    let air = FibonacciAir {};
+    let trace = generate_trace_rows::<KoalaBear>(0, 1, 32);
+    let public_values = [
+        KoalaBear::ZERO,
+        KoalaBear::ONE,
+        fibonacci_output::<KoalaBear>(32),
+    ];
+    let salted_proof = prove(&salted_proving, &air, trace, &public_values).unwrap();
+
+    let salted_verifying = koala_bear_d4_poseidon2_salted(
+        &salted_descriptor,
+        &limits,
+        CountingRng::new(92, Arc::new(AtomicUsize::new(0))),
+        CountingRng::new(93, Arc::new(AtomicUsize::new(0))),
+        CountingRng::new(94, Arc::new(AtomicUsize::new(0))),
+    )
+    .unwrap();
+    assert_eq!(salted_verifying.ood_proof_of_work_bits(), 12);
+    verify(&salted_verifying, &air, &salted_proof, &public_values)
+        .expect("valid salted hiding proof with 12-bit OOD PoW must verify");
+
+    let mut mutated_salted = salted_proof;
+    mutated_salted.ood_pow_witness += KoalaBear::ONE;
+    assert!(
+        verify(&salted_verifying, &air, &mutated_salted, &public_values).is_err(),
+        "mutated ood_pow_witness on salted hiding suite must be rejected"
+    );
+}

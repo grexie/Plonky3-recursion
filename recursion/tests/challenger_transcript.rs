@@ -907,9 +907,8 @@ mod baby_bear_d4 {
             .expect("valid PoW witness should satisfy circuit constraints");
     }
 
-    /// Test that `check_pow_witness` with `pow_bits = 0` is a no-op: the circuit
-    /// state is unchanged and running succeeds without any additional Poseidon2
-    /// calls.
+    /// Test that `check_pow_witness` with `pow_bits = 0` leaves the challenger
+    /// state unchanged for canonical zero witnesses and rejects non-zero witnesses.
     #[test]
     fn test_check_pow_witness_zero_bits_is_noop() {
         let perm = default_babybear_poseidon2_16();
@@ -926,15 +925,15 @@ mod baby_bear_d4 {
             RecursiveChallenger::<F, EF>::observe(&mut circuit_challenger, &mut circuit, t);
         }
 
-        // With 0 bits, check_pow_witness is a no-op; the witness value is irrelevant.
-        let dummy_witness = circuit.define_const(EF::from(F::from_u64(999)));
+        // Canonical zero witness succeeds without modifying the transcript.
+        let zero_witness = circuit.define_const(EF::ZERO);
         RecursiveChallenger::<F, EF>::check_pow_witness(
             &mut circuit_challenger,
             &mut circuit,
             0,
-            dummy_witness,
+            zero_witness,
         )
-        .expect("check_pow_witness(0) should succeed");
+        .expect("check_pow_witness(0, 0) should succeed");
 
         // The transcript should still agree with native (no witness was observed).
         let native_s: F = native.sample();
@@ -946,7 +945,29 @@ mod baby_bear_d4 {
         compiled
             .runner()
             .run()
-            .expect("zero-bit PoW check should leave transcript unchanged");
+            .expect("zero-bit PoW check with zero witness should leave transcript unchanged");
+
+        // Non-zero witness at 0 bits must be rejected (PLONKY3-003).
+        let mut bad_circuit = setup_circuit_with_poseidon2();
+        let mut bad_challenger = CircuitChallenger::<WIDTH, RATE, Poseidon2Config>::new_babybear();
+        let nonzero_witness = bad_circuit.public_input();
+        RecursiveChallenger::<F, EF>::check_pow_witness(
+            &mut bad_challenger,
+            &mut bad_circuit,
+            0,
+            nonzero_witness,
+        )
+        .expect("check_pow_witness(0, witness) builds constraints");
+        let bad_compiled = bad_circuit.build().expect("circuit should build");
+        let mut bad_runner = bad_compiled.runner();
+        bad_runner.set_public_inputs(&[EF::ONE]).unwrap();
+        assert!(
+            matches!(
+                bad_runner.run(),
+                Err(p3_circuit::CircuitError::WitnessConflict { .. })
+            ),
+            "check_pow_witness(0, nonzero) must fail with WitnessConflict"
+        );
     }
 
     /// Edge case: Extension field samples draining output buffer.

@@ -480,12 +480,17 @@ where
         observe_commitment::<SC>(&mut challenger, &global.commitment);
     }
 
-    // The lookup phase grinds before its challenges; a zero difficulty absorbs nothing.
+    // The lookup phase grinds before its challenges; a zero difficulty requires zero witness.
     if is_lookup {
         let witness = lookup_pow_witness.ok_or(GenerationError::InvalidPowWitness)?;
+        if config.lookup_proof_of_work_bits() == 0 && witness != Val::<SC>::ZERO {
+            return Err(GenerationError::InvalidPowWitness);
+        }
         if !challenger.check_witness(config.lookup_proof_of_work_bits(), witness) {
             return Err(GenerationError::InvalidPowWitness);
         }
+    } else if lookup_pow_witness.is_some() {
+        return Err(GenerationError::InvalidPowWitness);
     }
     let different_challenges =
         get_different_perm_challenges::<SC, LG, _>(&mut challenger, all_lookups, lookup_gadget);
@@ -501,6 +506,9 @@ where
     observe_commitment::<SC>(&mut challenger, &commitments.quotient_chunks);
     if let Some(random_commit) = &commitments.random {
         observe_commitment::<SC>(&mut challenger, random_commit);
+    }
+    if config.ood_proof_of_work_bits() == 0 && *ood_pow_witness != Val::<SC>::ZERO {
+        return Err(GenerationError::InvalidPowWitness);
     }
     if !challenger.check_witness(config.ood_proof_of_work_bits(), *ood_pow_witness) {
         return Err(GenerationError::InvalidPowWitness);
@@ -838,6 +846,9 @@ where
     observe_commitment::<SC>(&mut challenger, &commitments.quotient_chunks);
     if let Some(random_commit) = commitments.random.clone() {
         observe_commitment::<SC>(&mut challenger, &random_commit);
+    }
+    if config.ood_proof_of_work_bits() == 0 && proof.ood_pow_witness != Val::<SC>::ZERO {
+        return Err(GenerationError::InvalidPowWitness);
     }
     if !challenger.check_witness(config.ood_proof_of_work_bits(), proof.ood_pow_witness) {
         return Err(GenerationError::InvalidPowWitness);

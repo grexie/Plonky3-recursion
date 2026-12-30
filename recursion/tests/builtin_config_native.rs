@@ -216,3 +216,34 @@ fn whir_factories_retain_exact_protocol_modes_and_derive_sealed_verifier_params(
     );
     assert_eq!(koala_config.whir_verifier_params().folding(), 3);
 }
+
+#[test]
+fn fri_factories_wire_lookup_pow_bits_into_stark_config() {
+    let limits = VerifierLimits::default();
+    let binary_desc = descriptor(SuiteIdV1::KoalaBearD4Poseidon2BinaryFri).with_lookup_pow_bits(14);
+    let binary_cfg = koala_bear_d4_poseidon2_binary(&binary_desc, &limits).unwrap();
+    assert_eq!(binary_cfg.lookup_proof_of_work_bits(), 14);
+
+    let quat_desc =
+        descriptor(SuiteIdV1::KoalaBearD4Poseidon2QuaternaryFri).with_lookup_pow_bits(16);
+    let quat_cfg = koala_bear_d4_poseidon2_quaternary(&quat_desc, &limits).unwrap();
+    assert_eq!(quat_cfg.lookup_proof_of_work_bits(), 16);
+
+    let hiding_desc =
+        descriptor(SuiteIdV1::KoalaBearD4Poseidon2RandomCodewordFri).with_lookup_pow_bits(12);
+    let hiding_cfg =
+        koala_bear_d4_poseidon2_random_codeword(&hiding_desc, &limits, StdRng::seed_from_u64(7))
+            .unwrap();
+    assert_eq!(hiding_cfg.lookup_proof_of_work_bits(), 12);
+
+    let salted_desc = descriptor(SuiteIdV1::KoalaBearD4Poseidon2SaltedFri).with_lookup_pow_bits(10);
+    let salted_cfg = koala_bear_d4_poseidon2_salted(
+        &salted_desc,
+        &limits,
+        StdRng::seed_from_u64(1),
+        StdRng::seed_from_u64(2),
+        StdRng::seed_from_u64(3),
+    )
+    .unwrap();
+    assert_eq!(salted_cfg.lookup_proof_of_work_bits(), 10);
+}

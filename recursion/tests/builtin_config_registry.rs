@@ -333,3 +333,64 @@ fn whir_security_assumption_ids_are_closed_and_not_normalized() {
     );
     unique.validate(&VerifierLimits::default()).unwrap();
 }
+
+#[test]
+fn fri_descriptor_enforces_ood_and_lookup_pow_bits_below_field_width() {
+    let limits = VerifierLimits::default();
+    for suite in [
+        SuiteIdV1::KoalaBearD4Poseidon2BinaryFri,
+        SuiteIdV1::KoalaBearD4Poseidon2QuaternaryFri,
+    ] {
+        // Max valid PoW bit width for 31-bit KoalaBear is 30 (< Val::bits() == 31).
+        let ok_ood = ordinary_fri(suite).with_ood_pow_bits(30);
+        ok_ood.validate(&limits).unwrap();
+        let ok_lookup = ordinary_fri(suite).with_lookup_pow_bits(30);
+        ok_lookup.validate(&limits).unwrap();
+
+        for invalid_bits in [31u32, 32, 64, 255] {
+            let err_ood = ordinary_fri(suite).with_ood_pow_bits(invalid_bits);
+            assert_eq!(
+                err_ood.validate(&limits),
+                Err(BuiltinConfigError::InvalidParameter {
+                    component: "ood_pow_bits",
+                    value: invalid_bits,
+                })
+            );
+            let err_lookup = ordinary_fri(suite).with_lookup_pow_bits(invalid_bits as u8);
+            assert_eq!(
+                err_lookup.validate(&limits),
+                Err(BuiltinConfigError::InvalidParameter {
+                    component: "lookup_pow_bits",
+                    value: invalid_bits,
+                })
+            );
+        }
+    }
+
+    // Goldilocks (64-bit) permits up to 63 bits and rejects 64 and 255.
+    ordinary_fri(SuiteIdV1::GoldilocksD2Poseidon2BinaryFri)
+        .with_ood_pow_bits(63)
+        .with_lookup_pow_bits(63)
+        .validate(&limits)
+        .unwrap();
+    for invalid_bits in [64u32, 255] {
+        assert!(matches!(
+            ordinary_fri(SuiteIdV1::GoldilocksD2Poseidon2BinaryFri)
+                .with_ood_pow_bits(invalid_bits)
+                .validate(&limits),
+            Err(BuiltinConfigError::InvalidParameter {
+                component: "ood_pow_bits",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ordinary_fri(SuiteIdV1::GoldilocksD2Poseidon2BinaryFri)
+                .with_lookup_pow_bits(invalid_bits as u8)
+                .validate(&limits),
+            Err(BuiltinConfigError::InvalidParameter {
+                component: "lookup_pow_bits",
+                ..
+            })
+        ));
+    }
+}

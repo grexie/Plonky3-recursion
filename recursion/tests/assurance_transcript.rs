@@ -220,13 +220,13 @@ fn run_schedule<
             op += 1;
         }
 
-        // Zero-bit PoW is a no-op; the immediately following sample proves state parity.
-        let ignored_witness = circuit.define_const(EF::from(F::from_u64(rng.next_u64())));
+        // Zero-bit PoW requires the canonical zero witness and leaves the challenger state unchanged.
+        let zero_witness = circuit.define_const(EF::ZERO);
         RecursiveChallenger::<F, EF>::check_pow_witness(
             &mut recursive,
             &mut circuit,
             0,
-            ignored_witness,
+            zero_witness,
         )
         .unwrap_or_else(|error| {
             panic!(

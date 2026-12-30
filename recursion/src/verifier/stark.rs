@@ -306,10 +306,17 @@ where
         .map(|domain| pcs.natural_domain_for_degree(pcs.size(domain) << (config.is_zk())))
         .collect_vec();
 
-    // Validate OOD proof-of-work difficulty fits within the base field width.
-    if config.ood_proof_of_work_bits() >= usize::BITS as usize {
+    // Validate OOD proof-of-work difficulty fits strictly within the base field bit width
+    // (2^bits < |F| and fits in a machine word).
+    let ood_pow_bits = config.ood_proof_of_work_bits();
+    if ood_pow_bits >= Val::<SC>::bits()
+        || ood_pow_bits >= usize::BITS as usize
+        || 1u64
+            .checked_shl(ood_pow_bits as u32)
+            .is_none_or(|range| range >= Val::<SC>::ORDER_U64)
+    {
         return Err(VerificationError::InvalidProofShape(
-            "recursive uni-STARK OOD proof of work exceeds machine word".to_string(),
+            "recursive uni-STARK OOD proof of work exceeds base field bit width".to_string(),
         ));
     }
 
@@ -739,4 +746,214 @@ where
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use p3_circuit::CircuitBuilder;
+    use p3_circuit::ops::{Poseidon2Config, generate_poseidon2_trace, generate_recompose_trace};
+    use p3_circuit::test_utils::{FibonacciAir, generate_trace_rows};
+    use p3_field::PrimeCharacteristicRing;
+    use p3_koala_bear::{KoalaBear, default_koalabear_poseidon2_16};
+    use p3_poseidon2_circuit_air::KoalaBearD4Width16;
+    use p3_test_utils::koala_bear_params::{
+        Challenge, DIGEST_ELEMS, F, MyCompress, MyConfig, MyHash, RATE, WIDTH, make_test_config,
+        test_fri_scalars,
+    };
+    use p3_uni_stark::{prove, verify};
+
+    use super::verify_p3_uni_proof_circuit;
+    use crate::StarkVerifierInputsBuilder;
+    use crate::pcs::fri::{
+        FriProofTargets, FriVerifierParams, InputProofTargets, MerkleCapTargets,
+        RecExtensionValMmcs, RecValMmcs, Witness,
+    };
+    use crate::pcs::{restore_fri_query_paths, set_fri_mmcs_private_data};
+    use crate::verifier::VerificationError;
+
+    type RecVal = RecValMmcs<F, DIGEST_ELEMS, MyHash, MyCompress>;
+    type InnerFri = FriProofTargets<
+        F,
+        Challenge,
+        RecExtensionValMmcs<F, Challenge, DIGEST_ELEMS, RecVal>,
+        InputProofTargets<F, Challenge, RecVal>,
+        Witness<F>,
+    >;
+
+    #[test]
+    fn uni_recursive_verifier_rejects_ood_pow_bits_at_or_above_field_bits() {
+        let valid_config = make_test_config();
+        let air = FibonacciAir {};
+        let trace = generate_trace_rows::<KoalaBear>(0, 1, 8);
+        let pis = [
+            KoalaBear::ZERO,
+            KoalaBear::ONE,
+            KoalaBear::from_u64(21),
+        ];
+        let proof = prove(&valid_config, &air, trace, &pis).unwrap();
+        verify(&valid_config, &air, &proof, &pis).unwrap();
+
+        let scalars = test_fri_scalars();
+        let fri_params = FriVerifierParams::with_mmcs(
+            scalars.log_blowup,
+            scalars.log_final_poly_len,
+            scalars.max_log_arity,
+            scalars.commit_pow_bits,
+            scalars.query_pow_bits,
+            scalars.num_queries,
+            Poseidon2Config::KOALA_BEAR_D4_W16,
+        );
+
+        for invalid_bits in [31usize, 32, 64, 255] {
+            let bad_config = make_test_config().with_ood_proof_of_work_bits(invalid_bits);
+            let mut circuit = CircuitBuilder::<Challenge>::new();
+            let vi = StarkVerifierInputsBuilder::<
+                MyConfig,
+                MerkleCapTargets<F, DIGEST_ELEMS>,
+                InnerFri,
+            >::allocate(&mut circuit, &proof, None, pis.len());
+            let res = verify_p3_uni_proof_circuit::<
+                FibonacciAir,
+                MyConfig,
+                MerkleCapTargets<F, DIGEST_ELEMS>,
+                InputProofTargets<F, Challenge, RecValMmcs<F, DIGEST_ELEMS, MyHash, MyCompress>>,
+                InnerFri,
+                Poseidon2Config,
+                WIDTH,
+                RATE,
+            >(
+                &bad_config,
+                &air,
+                &mut circuit,
+                &vi.proof_targets,
+                &vi.air_public_targets,
+                &vi.preprocessed_commit,
+                &fri_params,
+                Poseidon2Config::KOALA_BEAR_D4_W16,
+            );
+            assert!(
+                matches!(res, Err(VerificationError::InvalidProofShape(_))),
+                "expected InvalidProofShape for ood_pow_bits={invalid_bits}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn uni_recursive_verifier_rejects_nonzero_ood_pow_witness_at_zero_bits() {
+        let config = make_test_config();
+        let air = FibonacciAir {};
+        let trace = generate_trace_rows::<KoalaBear>(0, 1, 8);
+        let pis = [
+            KoalaBear::ZERO,
+            KoalaBear::ONE,
+            KoalaBear::from_u64(21),
+        ];
+        let mut proof = prove(&config, &air, trace, &pis).unwrap();
+        verify(&config, &air, &proof, &pis).unwrap();
+
+        let scalars = test_fri_scalars();
+        let fri_params = FriVerifierParams::with_mmcs(
+            scalars.log_blowup,
+            scalars.log_final_poly_len,
+            scalars.max_log_arity,
+            scalars.commit_pow_bits,
+            scalars.query_pow_bits,
+            scalars.num_queries,
+            Poseidon2Config::KOALA_BEAR_D4_W16,
+        );
+
+        let mut circuit = CircuitBuilder::<Challenge>::new();
+        circuit.enable_poseidon2_perm::<KoalaBearD4Width16, _>(
+            generate_poseidon2_trace::<Challenge, KoalaBearD4Width16>,
+            default_koalabear_poseidon2_16(),
+        );
+        circuit.enable_recompose::<F>(generate_recompose_trace::<F, Challenge>);
+        let vi = StarkVerifierInputsBuilder::<
+            MyConfig,
+            MerkleCapTargets<F, DIGEST_ELEMS>,
+            InnerFri,
+        >::allocate(&mut circuit, &proof, None, pis.len());
+        let op_ids = verify_p3_uni_proof_circuit::<
+            FibonacciAir,
+            MyConfig,
+            MerkleCapTargets<F, DIGEST_ELEMS>,
+            InputProofTargets<F, Challenge, RecValMmcs<F, DIGEST_ELEMS, MyHash, MyCompress>>,
+            InnerFri,
+            Poseidon2Config,
+            WIDTH,
+            RATE,
+        >(
+            &config,
+            &air,
+            &mut circuit,
+            &vi.proof_targets,
+            &vi.air_public_targets,
+            &vi.preprocessed_commit,
+            &fri_params,
+            Poseidon2Config::KOALA_BEAR_D4_W16,
+        )
+        .unwrap();
+
+        let compiled = circuit.build().unwrap();
+        let transcript =
+            crate::generation::replay_uni_stark_transcript(&config, &air, &proof, &pis, None)
+                .unwrap();
+        let (val_mmcs, native_fri) = p3_test_utils::koala_bear_params::test_fri_instance();
+        let mut challenger = transcript.challenger;
+        crate::generation::observe_opened_values::<MyConfig>(
+            &mut challenger,
+            &transcript.commitments_with_opening_points,
+            native_fri.batch_proof_of_work_bits,
+        );
+        let claims: alloc::vec::Vec<_> = transcript
+            .commitments_with_opening_points
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let query_paths = restore_fri_query_paths(
+            &native_fri,
+            &val_mmcs,
+            &val_mmcs,
+            &proof.opening_proof,
+            &mut challenger,
+            &claims,
+        )
+        .unwrap();
+
+        // Honest zero ood_pow_witness passes.
+        let (pub_ok, priv_ok) = vi.pack_values(&pis, &proof, &None);
+        let mut runner_ok = compiled.runner();
+        runner_ok.set_public_inputs(&pub_ok).unwrap();
+        runner_ok.set_private_inputs(&priv_ok).unwrap();
+        set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
+            &mut runner_ok,
+            &op_ids,
+            &query_paths,
+            Poseidon2Config::KOALA_BEAR_D4_W16,
+        )
+        .unwrap();
+        runner_ok.run().expect("canonical zero witness must pass");
+
+        // Non-zero ood_pow_witness at ood_pow_bits = 0 must be rejected (matching native NonCanonicalOodPowWitness).
+        proof.ood_pow_witness = KoalaBear::ONE;
+        assert!(verify(&config, &air, &proof, &pis).is_err());
+        let (pub_bad, priv_bad) = vi.pack_values(&pis, &proof, &None);
+        let mut runner_bad = compiled.runner();
+        runner_bad.set_public_inputs(&pub_bad).unwrap();
+        runner_bad.set_private_inputs(&priv_bad).unwrap();
+        set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
+            &mut runner_bad,
+            &op_ids,
+            &query_paths,
+            Poseidon2Config::KOALA_BEAR_D4_W16,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                runner_bad.run(),
+                Err(p3_circuit::CircuitError::WitnessConflict { .. })
+            ),
+            "recursive verifier must reject non-zero ood_pow_witness at ood_pow_bits = 0"
+        );
+    }
 }

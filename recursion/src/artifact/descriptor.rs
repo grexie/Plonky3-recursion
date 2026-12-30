@@ -1022,7 +1022,9 @@ pub(crate) fn write_config(
 ) -> Result<(), ArtifactError> {
     match descriptor {
         BuiltinConfigDescriptorV1::Fri(config) => {
-            let tag = if config.batch_pow_bits() > 0 || config.ood_pow_bits() > 0 {
+            let tag = if config.lookup_pow_bits() > 0 {
+                3u8
+            } else if config.batch_pow_bits() > 0 || config.ood_pow_bits() > 0 {
                 2u8
             } else {
                 0u8
@@ -1039,9 +1041,12 @@ pub(crate) fn write_config(
             writer.write_u32(config.commit_cap_height())?;
             writer.write_u32(config.num_random_codewords())?;
             writer.write_u32(config.salt_elements())?;
-            if tag == 2 {
+            if tag == 2 || tag == 3 {
                 writer.write_u32(config.batch_pow_bits())?;
                 writer.write_u32(config.ood_pow_bits())?;
+            }
+            if tag == 3 {
+                writer.write_u8(config.lookup_pow_bits())?;
             }
             Ok(())
         }
@@ -1082,7 +1087,7 @@ pub(crate) fn read_config(
         return Err(ArtifactError::NonCanonicalMetadata);
     }
     let descriptor = match tag {
-        0 | 2 => {
+        0 | 2 | 3 => {
             let mut cfg = FriConfigV1::new(
                 expected_suite,
                 reader.read_u32()?,
@@ -1096,13 +1101,20 @@ pub(crate) fn read_config(
                 reader.read_u32()?,
                 reader.read_u32()?,
             );
-            if tag == 2 {
+            if tag == 2 || tag == 3 {
                 let bp = reader.read_u32()?;
                 let op = reader.read_u32()?;
-                if bp == 0 && op == 0 {
+                if tag == 2 && bp == 0 && op == 0 {
                     return Err(ArtifactError::NonCanonicalMetadata);
                 }
                 cfg = cfg.with_batch_pow_bits(bp).with_ood_pow_bits(op);
+            }
+            if tag == 3 {
+                let lp = reader.read_u8()?;
+                if lp == 0 {
+                    return Err(ArtifactError::NonCanonicalMetadata);
+                }
+                cfg = cfg.with_lookup_pow_bits(lp);
             }
             BuiltinConfigDescriptorV1::Fri(cfg)
         }
@@ -1343,7 +1355,29 @@ mod tests {
             20,
             0,
         ));
-        for descriptor in [ordinary(), whir(), reduced_domain] {
+        for descriptor in [
+            ordinary(),
+            BuiltinConfigDescriptorV1::Fri(
+                FriConfigV1::new(
+                    SuiteIdV1::KoalaBearD4Poseidon2BinaryFri,
+                    2,
+                    1,
+                    2,
+                    16,
+                    7,
+                    5,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .with_batch_pow_bits(20)
+                .with_ood_pow_bits(12)
+                .with_lookup_pow_bits(14),
+            ),
+            whir(),
+            reduced_domain,
+        ] {
             let limits = ArtifactLimits::default();
             let mut writer = Writer::new(1024);
             write_config(&mut writer, &descriptor).unwrap();

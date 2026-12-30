@@ -518,8 +518,20 @@ where
         witness_bits: usize,
         witness: Target,
     ) -> Result<(), CircuitBuilderError> {
-        // When no PoW is required, keep challenger state unchanged
+        // When no PoW is required, keep challenger state unchanged and enforce the
+        // canonical zero witness expected by native STARK/PCS verifiers.
+        //
+        // Avoid `circuit.assert_zero(witness)` directly: `witness` may be a `Public`
+        // target, and aliasing a `Public` slot directly to `Target::ZERO` (`Const(0)`)
+        // causes both `ConstAir` and `PublicAir` to emit `WitnessChecks` sends for the
+        // same witness slot. Compare two fresh ALU outputs instead.
         if witness_bits == 0 {
+            if witness != Target::ZERO {
+                let difference = circuit.sub(witness, Target::ZERO);
+                let negative = circuit.sub(Target::ZERO, witness);
+                let zero = circuit.add(witness, negative);
+                circuit.connect(difference, zero);
+            }
             return Ok(());
         }
 

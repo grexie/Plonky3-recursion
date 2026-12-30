@@ -389,6 +389,10 @@ struct TestCircuitProofData {
 }
 
 fn get_test_circuit_proof() -> TestCircuitProofData {
+    get_test_circuit_proof_with_lookup_pow(0)
+}
+
+fn get_test_circuit_proof_with_lookup_pow(lookup_pow_bits: usize) -> TestCircuitProofData {
     let n = 10;
 
     // Get a circuit that computes arithmetic operations.
@@ -396,7 +400,7 @@ fn get_test_circuit_proof() -> TestCircuitProofData {
 
     let table_packing = TablePacking::new(4, 4);
 
-    let config_proving = get_proving_config();
+    let config_proving = get_proving_config().with_lookup_proof_of_work_bits(lookup_pow_bits);
 
     let circuit = builder.build().unwrap();
     let (airs_degrees, primitive_columns, non_primitive_columns) =
@@ -439,7 +443,9 @@ fn get_test_circuit_proof() -> TestCircuitProofData {
         .prove_all_tables(&traces, &circuit_prover_data)
         .unwrap();
 
-    let (config, fri_verifier_params, pow_bits, log_height_max) = get_recursive_config_and_params();
+    let (base_config, fri_verifier_params, pow_bits, log_height_max) =
+        get_recursive_config_and_params();
+    let config = base_config.with_lookup_proof_of_work_bits(lookup_pow_bits);
     let params = Parameters {
         fri_verifier_params,
         pow_bits,
@@ -456,6 +462,229 @@ fn get_test_circuit_proof() -> TestCircuitProofData {
         pis,
         prover,
     }
+}
+
+#[test]
+fn test_arith_lookups_with_nonzero_lookup_pow_bits() {
+    use p3_uni_stark::StarkGenericConfig;
+    let TestCircuitProofData {
+        mut batch_stark_proof,
+        circuit_prover_data,
+        lookup_gadget,
+        config,
+        params,
+        pis,
+        prover,
+    } = get_test_circuit_proof_with_lookup_pow(14);
+    let common = circuit_prover_data.common_data();
+    assert_eq!(config.lookup_proof_of_work_bits(), 14);
+    assert!(batch_stark_proof.proof.lookup_pow_witness.is_some());
+
+    prover.verify_all_tables::<F>(&batch_stark_proof).unwrap();
+
+    let mut circuit_builder = setup_circuit_builder();
+    let (verifier_inputs, _all_challenges) = get_verifier_inputs_and_challenges(
+        &mut circuit_builder,
+        &config,
+        &params,
+        &batch_stark_proof,
+        common,
+        &pis,
+        &lookup_gadget,
+    );
+
+    let verification_circuit = circuit_builder.build().unwrap();
+    let (builder, mmcs_op_ids) = verifier_inputs.unwrap();
+    let (public_inputs, private_inputs) =
+        builder.pack_values(&pis, &batch_stark_proof.proof, common);
+
+    let (
+        OpeningTranscript {
+            mut challenger,
+            commitments_with_opening_points,
+        },
+        _,
+    ) = p3_recursion::replay_batch_stark_transcript(
+        &native_airs(&batch_stark_proof),
+        &config,
+        &batch_stark_proof.proof,
+        &pis,
+        common,
+        &lookup_gadget,
+    )
+    .unwrap();
+    let (val_mmcs, fri_params) = test_fri_instance();
+    observe_opened_values::<MyConfig>(
+        &mut challenger,
+        &commitments_with_opening_points,
+        fri_params.batch_proof_of_work_bits,
+    );
+    let claims: Vec<_> = commitments_with_opening_points
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+    let query_paths = restore_fri_query_paths(
+        &fri_params,
+        &val_mmcs,
+        &val_mmcs,
+        &batch_stark_proof.proof.opening_proof,
+        &mut challenger,
+        &claims,
+    )
+    .unwrap();
+
+    // Valid proof with 14-bit lookup PoW must pass recursive verification.
+    let mut runner = verification_circuit.runner();
+    runner.set_public_inputs(&public_inputs).unwrap();
+    runner.set_private_inputs(&private_inputs).unwrap();
+    set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
+        &mut runner,
+        &mmcs_op_ids,
+        &query_paths,
+        Poseidon2Config::BABY_BEAR_D4_W16,
+    )
+    .unwrap();
+    runner
+        .run()
+        .expect("recursive verification with 14-bit lookup PoW should succeed");
+
+    // Perturbed lookup_pow_witness must be rejected natively, in replay, and in-circuit.
+    let orig = batch_stark_proof.proof.lookup_pow_witness.unwrap();
+    batch_stark_proof.proof.lookup_pow_witness = Some(orig + F::ONE);
+    assert!(prover.verify_all_tables::<F>(&batch_stark_proof).is_err());
+    assert!(matches!(
+        p3_recursion::replay_batch_stark_transcript(
+            &native_airs(&batch_stark_proof),
+            &config,
+            &batch_stark_proof.proof,
+            &pis,
+            common,
+            &lookup_gadget,
+        ),
+        Err(GenerationError::InvalidPowWitness)
+    ));
+
+    let (bad_public, bad_private) = builder.pack_values(&pis, &batch_stark_proof.proof, common);
+    let mut bad_runner = verification_circuit.runner();
+    bad_runner.set_public_inputs(&bad_public).unwrap();
+    bad_runner.set_private_inputs(&bad_private).unwrap();
+    set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
+        &mut bad_runner,
+        &mmcs_op_ids,
+        &query_paths,
+        Poseidon2Config::BABY_BEAR_D4_W16,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            bad_runner.run(),
+            Err(p3_circuit::CircuitError::WitnessConflict { .. })
+        ),
+        "perturbed lookup_pow_witness must be rejected in-circuit"
+    );
+}
+
+#[test]
+fn test_batch_rejects_nonzero_pow_witnesses_at_zero_bits() {
+    let TestCircuitProofData {
+        mut batch_stark_proof,
+        circuit_prover_data,
+        lookup_gadget,
+        config,
+        params,
+        pis,
+        ..
+    } = get_test_circuit_proof();
+    let common = circuit_prover_data.common_data();
+
+    let mut circuit_builder = setup_circuit_builder();
+    let (verifier_inputs, _) = get_verifier_inputs_and_challenges(
+        &mut circuit_builder,
+        &config,
+        &params,
+        &batch_stark_proof,
+        common,
+        &pis,
+        &lookup_gadget,
+    );
+    let verification_circuit = circuit_builder.build().unwrap();
+    let (builder, mmcs_op_ids) = verifier_inputs.unwrap();
+
+    let (
+        OpeningTranscript {
+            mut challenger,
+            commitments_with_opening_points,
+        },
+        _,
+    ) = p3_recursion::replay_batch_stark_transcript(
+        &native_airs(&batch_stark_proof),
+        &config,
+        &batch_stark_proof.proof,
+        &pis,
+        common,
+        &lookup_gadget,
+    )
+    .unwrap();
+    let (val_mmcs, fri_params) = test_fri_instance();
+    observe_opened_values::<MyConfig>(
+        &mut challenger,
+        &commitments_with_opening_points,
+        fri_params.batch_proof_of_work_bits,
+    );
+    let claims: Vec<_> = commitments_with_opening_points
+        .iter()
+        .cloned()
+        .map(Into::into)
+        .collect();
+    let query_paths = restore_fri_query_paths(
+        &fri_params,
+        &val_mmcs,
+        &val_mmcs,
+        &batch_stark_proof.proof.opening_proof,
+        &mut challenger,
+        &claims,
+    )
+    .unwrap();
+
+    // Non-zero ood_pow_witness at ood_pow_bits = 0 must be rejected.
+    let orig_ood_witness = batch_stark_proof.proof.ood_pow_witness;
+    batch_stark_proof.proof.ood_pow_witness = F::ONE;
+    let (bad_ood_pub, bad_ood_priv) = builder.pack_values(&pis, &batch_stark_proof.proof, common);
+    batch_stark_proof.proof.ood_pow_witness = orig_ood_witness;
+    let mut runner = verification_circuit.runner();
+    runner.set_public_inputs(&bad_ood_pub).unwrap();
+    runner.set_private_inputs(&bad_ood_priv).unwrap();
+    set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
+        &mut runner,
+        &mmcs_op_ids,
+        &query_paths,
+        Poseidon2Config::BABY_BEAR_D4_W16,
+    )
+    .unwrap();
+    assert!(matches!(
+        runner.run(),
+        Err(p3_circuit::CircuitError::WitnessConflict { .. })
+    ));
+
+    // Non-zero lookup_pow_witness at lookup_pow_bits = 0 must be rejected.
+    let mut bad_lookup = batch_stark_proof.proof;
+    bad_lookup.lookup_pow_witness = Some(F::ONE);
+    let (bad_lookup_pub, bad_lookup_priv) = builder.pack_values(&pis, &bad_lookup, common);
+    let mut runner = verification_circuit.runner();
+    runner.set_public_inputs(&bad_lookup_pub).unwrap();
+    runner.set_private_inputs(&bad_lookup_priv).unwrap();
+    set_fri_mmcs_private_data::<F, Challenge, DIGEST_ELEMS>(
+        &mut runner,
+        &mmcs_op_ids,
+        &query_paths,
+        Poseidon2Config::BABY_BEAR_D4_W16,
+    )
+    .unwrap();
+    assert!(matches!(
+        runner.run(),
+        Err(p3_circuit::CircuitError::WitnessConflict { .. })
+    ));
 }
 
 // Returns the proving configuration for the initial circuit.

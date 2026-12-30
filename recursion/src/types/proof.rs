@@ -61,6 +61,9 @@ pub struct BatchProofTargets<
     /// Each present terminal is a single extension-field value (the sum of that AIR's per-row
     /// rational contributions); the cross-AIR sum is checked to be zero during verification.
     pub lookup_terminals: Vec<Option<Target>>,
+    /// Lookup proof-of-work witness checked prior to sampling lookup `(alpha, beta)` challenges.
+    /// `Some` iff the batch declares lookups.
+    pub lookup_pow_witness: Option<Target>,
     /// Out-of-domain proof-of-work witness checked prior to sampling `zeta`
     pub ood_pow_witness: Target,
     /// Log₂ of the trace domain size for all instances in a batch-STARK proof
@@ -350,6 +353,9 @@ impl<
                     .map(|_| circuit.alloc_public_input("lookup terminal"))
             })
             .collect::<Vec<_>>();
+        let lookup_pow_witness = input
+            .lookup_pow_witness
+            .map(|_| circuit.alloc_public_input("lookup PoW witness"));
         let ood_pow_witness = circuit.alloc_public_input("OOD PoW witness");
 
         for instance in &opened_values_targets.instances {
@@ -404,6 +410,7 @@ impl<
             flattened_opened_values_targets,
             opening_proof,
             lookup_terminals,
+            lookup_pow_witness,
             ood_pow_witness,
             degree_bits: input.degree_bits.clone(),
         }
@@ -416,7 +423,7 @@ impl<
             opening_proof,
             lookup_terminals,
             degree_bits: _,
-            lookup_pow_witness: _,
+            lookup_pow_witness,
             ood_pow_witness,
         } = input;
 
@@ -424,6 +431,7 @@ impl<
             .into_iter()
             .chain(OpeningProof::get_values(opening_proof))
             .chain(lookup_terminals.iter().flatten().map(|t| t.0))
+            .chain(lookup_pow_witness.iter().map(|&w| SC::Challenge::from(w)))
             .chain(core::iter::once(SC::Challenge::from(*ood_pow_witness)))
             .collect()
     }

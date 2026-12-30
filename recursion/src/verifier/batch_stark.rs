@@ -945,6 +945,7 @@ where
         opened_values_targets,
         opening_proof,
         lookup_terminals,
+        lookup_pow_witness,
         ood_pow_witness: _,
         degree_bits,
     } = proof_targets;
@@ -1194,10 +1195,28 @@ where
         Some(CommitmentRole::Trace)
     );
 
-    // The recursive verifier replays optional OOD grinding; lookup grinding remains zero.
-    if config.lookup_proof_of_work_bits() != 0 {
+    // Validate OOD and lookup proof-of-work difficulties fit strictly within the base field
+    // bit width (2^bits < |F| and fits in a machine word).
+    let ood_pow_bits = config.ood_proof_of_work_bits();
+    if ood_pow_bits >= Val::<SC>::bits()
+        || ood_pow_bits >= usize::BITS as usize
+        || 1u64
+            .checked_shl(ood_pow_bits as u32)
+            .is_none_or(|range| range >= Val::<SC>::ORDER_U64)
+    {
         return Err(VerificationError::InvalidProofShape(
-            "recursive batch-STARK verification requires zero lookup proof of work".to_string(),
+            "recursive batch-STARK OOD proof of work exceeds base field bit width".to_string(),
+        ));
+    }
+    let lookup_pow_bits = config.lookup_proof_of_work_bits();
+    if lookup_pow_bits >= Val::<SC>::bits()
+        || lookup_pow_bits >= usize::BITS as usize
+        || 1u64
+            .checked_shl(lookup_pow_bits as u32)
+            .is_none_or(|range| range >= Val::<SC>::ORDER_U64)
+    {
+        return Err(VerificationError::InvalidProofShape(
+            "recursive batch-STARK lookup proof of work exceeds base field bit width".to_string(),
         ));
     }
 
@@ -1244,6 +1263,20 @@ where
     if is_lookup != all_lookups.iter().any(|c| !c.is_empty()) {
         return Err(VerificationError::InvalidProofShape(
             "Mismatch between lookup commitment and lookup data".to_string(),
+        ));
+    }
+
+    // Check lookup PoW witness prior to sampling lookup `(alpha, beta)` challenges.
+    if is_lookup {
+        let witness = lookup_pow_witness.ok_or_else(|| {
+            VerificationError::InvalidProofShape(
+                "missing lookup PoW witness for batch with lookups".to_string(),
+            )
+        })?;
+        challenger.check_pow_witness(circuit, lookup_pow_bits, witness)?;
+    } else if lookup_pow_witness.is_some() {
+        return Err(VerificationError::InvalidProofShape(
+            "unexpected lookup PoW witness for batch with no lookups".to_string(),
         ));
     }
 
@@ -2706,5 +2739,94 @@ mod create_alu_air_tests {
     fn coherent_preprocessed_consumers_match_for_reordered_and_sparse_maps() {
         run_coherent_prefix_case(&[1, 0], &[1, 2]);
         run_coherent_prefix_case(&[0, 2], &[1, 0, 2]);
+    }
+
+    #[test]
+    fn batch_recursive_verifier_rejects_pow_bits_at_or_above_field_bits() {
+        type Config = p3_test_utils::koala_bear_params::MyConfig;
+        type F = Val<Config>;
+        type EF = <Config as StarkGenericConfig>::Challenge;
+        type RecVal = crate::pcs::fri::RecValMmcs<
+            F,
+            8,
+            p3_test_utils::koala_bear_params::MyHash,
+            p3_test_utils::koala_bear_params::MyCompress,
+        >;
+        type InputProof = crate::pcs::fri::InputProofTargets<F, EF, RecVal>;
+        type InnerFri = crate::pcs::fri::FriProofTargets<
+            F,
+            EF,
+            crate::pcs::fri::RecExtensionValMmcs<F, EF, 8, RecVal>,
+            InputProof,
+            crate::pcs::fri::Witness<F>,
+        >;
+
+        let base_config = p3_test_utils::koala_bear_params::make_test_config();
+        let airs = vec![PrefixAir {
+            prep_width: 0,
+            prep_next: false,
+        }];
+        let trace = RowMajorMatrix::new(vec![F::ZERO; 8], 1);
+        let prover_data =
+            p3_batch_stark::ProverData::from_airs_and_degrees(&base_config, &airs, &[8]).unwrap();
+        let traces = [&trace];
+        let public_values = [vec![]];
+        let instances =
+            p3_batch_stark::StarkInstance::new_multiple(&airs, &traces, &public_values);
+        let proof = p3_batch_stark::prove_batch(&base_config, &instances, &prover_data).unwrap();
+
+        let scalars = p3_test_utils::koala_bear_params::test_fri_scalars();
+        let fri_params = crate::pcs::fri::FriVerifierParams::with_mmcs(
+            scalars.log_blowup,
+            scalars.log_final_poly_len,
+            scalars.max_log_arity,
+            scalars.commit_pow_bits,
+            scalars.query_pow_bits,
+            scalars.num_queries,
+            Poseidon2Config::KOALA_BEAR_D4_W16,
+        );
+        let gadget = LogUpGadget::new();
+
+        for invalid_bits in [31usize, 32, 64, 255] {
+            for bad_config in [
+                p3_test_utils::koala_bear_params::make_test_config()
+                    .with_ood_proof_of_work_bits(invalid_bits),
+                p3_test_utils::koala_bear_params::make_test_config()
+                    .with_lookup_proof_of_work_bits(invalid_bits),
+            ] {
+                let mut circuit = CircuitBuilder::<EF>::new();
+                let vi = crate::BatchStarkVerifierInputsBuilder::<
+                    Config,
+                    crate::pcs::fri::MerkleCapTargets<F, 8>,
+                    InnerFri,
+                >::allocate(&mut circuit, &proof, &CommonData::empty(1), &[0])
+                .unwrap();
+                let res = super::verify_batch_circuit::<
+                    PrefixAir,
+                    Config,
+                    crate::pcs::fri::MerkleCapTargets<F, 8>,
+                    InputProof,
+                    InnerFri,
+                    LogUpGadget,
+                    Poseidon2Config,
+                    16,
+                    8,
+                >(
+                    &bad_config,
+                    &airs,
+                    &mut circuit,
+                    &vi.proof_targets,
+                    &vi.air_public_targets,
+                    &fri_params,
+                    &vi.common_data,
+                    &gadget,
+                    Poseidon2Config::KOALA_BEAR_D4_W16,
+                );
+                assert!(
+                    matches!(res, Err(crate::VerificationError::InvalidProofShape(_))),
+                    "expected InvalidProofShape for bits={invalid_bits}, got {res:?}"
+                );
+            }
+        }
     }
 }

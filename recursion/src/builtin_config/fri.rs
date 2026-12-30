@@ -302,7 +302,8 @@ macro_rules! ordinary_factory {
                 checked_parameters(descriptor, limits, $suite, ExtensionMmcs::new(commit_mmcs))?;
             let pcs = TwoAdicFriPcs::new(Radix2DitParallel::default(), input_mmcs, fri_params);
             let config = StarkConfig::new(pcs, DuplexChallenger::new($challenger_expr))
-                .with_ood_proof_of_work_bits(descriptor.ood_pow_bits() as usize);
+                .with_ood_proof_of_work_bits(descriptor.ood_pow_bits() as usize)
+                .with_lookup_proof_of_work_bits(descriptor.lookup_pow_bits() as usize);
             Ok(BuiltinFriConfig::new(
                 config,
                 *descriptor,
@@ -464,7 +465,9 @@ macro_rules! random_codeword_factory {
                 descriptor.num_random_codewords() as usize,
                 rng,
             );
-            let config = StarkConfig::new(pcs, DuplexChallenger::new($perm_expr));
+            let config = StarkConfig::new(pcs, DuplexChallenger::new($perm_expr))
+                .with_ood_proof_of_work_bits(descriptor.ood_pow_bits() as usize)
+                .with_lookup_proof_of_work_bits(descriptor.lookup_pow_bits() as usize);
             Ok(BuiltinFriConfig::new(
                 config,
                 *descriptor,
@@ -538,7 +541,9 @@ where
         descriptor.num_random_codewords() as usize,
         codeword_rng,
     );
-    let config = StarkConfig::new(pcs, DuplexChallenger::new(default_koalabear_poseidon2_16()));
+    let config = StarkConfig::new(pcs, DuplexChallenger::new(default_koalabear_poseidon2_16()))
+        .with_ood_proof_of_work_bits(descriptor.ood_pow_bits() as usize)
+        .with_lookup_proof_of_work_bits(descriptor.lookup_pow_bits() as usize);
     Ok(BuiltinFriConfig::new(
         config,
         *descriptor,

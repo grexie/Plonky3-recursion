@@ -435,6 +435,9 @@ where
     EF: ExtensionField<F>,
 {
     let num_phases = log_arities.len();
+    if num_phases == 0 {
+        return Vec::new();
+    }
     let one = builder.define_const(EF::ONE);
 
     // log_folded_height[i] = log_max_height - cumulative_bits[i+1]
@@ -445,7 +448,6 @@ where
     let max_chain_len = log_folded_heights[0];
 
     if max_chain_len == 0 {
-        builder.pop_scope();
         return vec![one; num_phases];
     }
 
@@ -630,6 +632,7 @@ fn evaluate_polynomial<EF: Field>(
         "we should have at least a constant polynomial"
     );
     if coefficients.len() == 1 {
+        builder.pop_scope(); // close `evaluate_polynomial` scope
         return coefficients[0];
     }
 
@@ -2244,5 +2247,36 @@ mod reduced_opening_tests {
             runner.set_public_inputs(&[EF::ONE]).unwrap();
             runner.run().unwrap();
         }
+    }
+
+    #[test]
+    fn precompute_subgroup_starts_and_constant_eval_preserve_builder_scope_depth() {
+        type EF = BinomialExtensionField<KoalaBear, 4>;
+
+        let mut builder = CircuitBuilder::<EF>::new();
+        builder.push_scope("outer_scope");
+        let x = builder.public_input();
+        let bits = [x, x];
+
+        // Empty schedule: must return empty without underflowing or altering scope depth.
+        let empty = super::precompute_subgroup_starts::<KoalaBear, EF>(&mut builder, &bits, 2, &[], &[0]);
+        assert!(empty.is_empty());
+
+        // Single phase consuming the full height (`max_chain_len == 0`): must preserve scope depth.
+        let single_full =
+            super::precompute_subgroup_starts::<KoalaBear, EF>(&mut builder, &bits, 2, &[2], &[0, 2]);
+        assert_eq!(single_full.len(), 1);
+        let one = builder.define_const(EF::ONE);
+        builder.connect(single_full[0], one);
+
+        // Constant polynomial (`coefficients.len() == 1`): must pop its pushed scope.
+        let constant_eval = evaluate_polynomial(&mut builder, &[x], x);
+        builder.connect(constant_eval, x);
+
+        builder.pop_scope();
+        let circuit = builder.build().unwrap();
+        let mut runner = circuit.runner();
+        runner.set_public_inputs(&[EF::ONE]).unwrap();
+        runner.run().unwrap();
     }
 }
