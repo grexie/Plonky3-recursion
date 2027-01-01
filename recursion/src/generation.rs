@@ -7,7 +7,7 @@ use p3_batch_stark::symbolic::get_log_num_quotient_chunks as get_batch_log_num_q
 use p3_batch_stark::{BatchProof, BatchShape, CommonData};
 use p3_challenger::{CanObserve, CanSample, CanSampleBits, FieldChallenger, GrindingChallenger};
 use p3_commit::{Mmcs, OpenedValues, Pcs, PolynomialSpace, UnivariateStarkPcs};
-use p3_field::{Algebra, BasedVectorSpace, PrimeCharacteristicRing, PrimeField, TwoAdicField};
+use p3_field::{Algebra, BasedVectorSpace, Field, PrimeCharacteristicRing, PrimeField, TwoAdicField};
 use p3_fri::{BatchMultiOpening, FriProof, FriShape, HidingFriPcs, PcsShape, TwoAdicFriPcs};
 use p3_lookup::logup::LogUpGadget;
 use p3_lookup::symbolic::InteractionSymbolicBuilder;
@@ -101,6 +101,32 @@ pub fn observe_opened_values<SC: StarkGenericConfig>(
             }
         }
     }
+}
+
+/// Checks a proof-of-work witness against `challenger`, defensively asserting that
+/// `bits < BF::bits()` so bit-decomposition witness generation never requests at or above
+/// the base field bit width (`PLONKY3-002`).
+fn check_pow_witness<BF, C>(
+    challenger: &mut C,
+    bits: usize,
+    witness: BF,
+) -> Result<(), GenerationError>
+where
+    BF: Field,
+    C: GrindingChallenger<Witness = BF>,
+{
+    assert!(
+        bits < BF::bits(),
+        "PoW bit count ({bits}) must be strictly less than base field bit width ({})",
+        BF::bits()
+    );
+    if bits == 0 && witness != BF::ZERO {
+        return Err(GenerationError::InvalidPowWitness);
+    }
+    if !challenger.check_witness(bits, witness) {
+        return Err(GenerationError::InvalidPowWitness);
+    }
+    Ok(())
 }
 
 /// Absorb a PCS commitment, disambiguating from the base-field `observe` a grinding challenger
@@ -481,14 +507,15 @@ where
     }
 
     // The lookup phase grinds before its challenges; a zero difficulty requires zero witness.
+    let lookup_pow_bits = config.lookup_proof_of_work_bits();
+    assert!(
+        lookup_pow_bits < Val::<SC>::bits(),
+        "lookup PoW bit count ({lookup_pow_bits}) must be strictly less than base field bit width ({})",
+        Val::<SC>::bits()
+    );
     if is_lookup {
         let witness = lookup_pow_witness.ok_or(GenerationError::InvalidPowWitness)?;
-        if config.lookup_proof_of_work_bits() == 0 && witness != Val::<SC>::ZERO {
-            return Err(GenerationError::InvalidPowWitness);
-        }
-        if !challenger.check_witness(config.lookup_proof_of_work_bits(), witness) {
-            return Err(GenerationError::InvalidPowWitness);
-        }
+        check_pow_witness(&mut challenger, lookup_pow_bits, witness)?;
     } else if lookup_pow_witness.is_some() {
         return Err(GenerationError::InvalidPowWitness);
     }
@@ -507,12 +534,11 @@ where
     if let Some(random_commit) = &commitments.random {
         observe_commitment::<SC>(&mut challenger, random_commit);
     }
-    if config.ood_proof_of_work_bits() == 0 && *ood_pow_witness != Val::<SC>::ZERO {
-        return Err(GenerationError::InvalidPowWitness);
-    }
-    if !challenger.check_witness(config.ood_proof_of_work_bits(), *ood_pow_witness) {
-        return Err(GenerationError::InvalidPowWitness);
-    }
+    check_pow_witness(
+        &mut challenger,
+        config.ood_proof_of_work_bits(),
+        *ood_pow_witness,
+    )?;
     let zeta: SC::Challenge = challenger.sample_algebra_element();
 
     let trace_domains: Vec<_> = degree_bits
@@ -847,12 +873,11 @@ where
     if let Some(random_commit) = commitments.random.clone() {
         observe_commitment::<SC>(&mut challenger, &random_commit);
     }
-    if config.ood_proof_of_work_bits() == 0 && proof.ood_pow_witness != Val::<SC>::ZERO {
-        return Err(GenerationError::InvalidPowWitness);
-    }
-    if !challenger.check_witness(config.ood_proof_of_work_bits(), proof.ood_pow_witness) {
-        return Err(GenerationError::InvalidPowWitness);
-    }
+    check_pow_witness(
+        &mut challenger,
+        config.ood_proof_of_work_bits(),
+        proof.ood_pow_witness,
+    )?;
     let zeta: SC::Challenge = challenger.sample_algebra_element();
     let zeta_next =
         init_trace_domain
@@ -1080,6 +1105,11 @@ where
 
     // PCS phase: domain separator, claimed openings, batch grind, `alpha`.
     observe_opened_values::<SC>(challenger, coms_to_verify, batch_pow_bits);
+    assert!(
+        batch_pow_bits < Val::<SC>::bits(),
+        "FRI batch PoW bit count ({batch_pow_bits}) must be strictly less than base field bit width ({})",
+        Val::<SC>::bits()
+    );
     if !challenger.check_witness(batch_pow_bits, opening_proof.batch_pow_witness) {
         return Err(GenerationError::InvalidPowWitness);
     }
@@ -1118,13 +1148,23 @@ where
     .seed(challenger);
 
     let grind = |challenger: &mut SC::Challenger, bits: usize, witness: Val<SC>| {
+        assert!(
+            bits < Val::<SC>::bits(),
+            "FRI PoW bit count ({bits}) must be strictly less than base field bit width ({})",
+            Val::<SC>::bits()
+        );
         // A zero difficulty leaves the transcript untouched, as the native check does.
         if bits == 0 {
             return SC::Challenge::ZERO;
         }
         challenger.observe(witness);
         let rand_f: Val<SC> = challenger.sample();
-        let rand_usize = rand_f.as_canonical_biguint().to_u64_digits()[0] as usize;
+        let rand_usize = rand_f
+            .as_canonical_biguint()
+            .to_u64_digits()
+            .first()
+            .copied()
+            .unwrap_or(0) as usize;
         SC::Challenge::from_usize(rand_usize)
     };
 
@@ -1145,6 +1185,11 @@ where
         opening_proof.query_pow_witness,
     ));
 
+    assert!(
+        log_global_max_height < Val::<SC>::bits(),
+        "FRI query index bit count ({log_global_max_height}) must be strictly less than base field bit width ({})",
+        Val::<SC>::bits()
+    );
     for _ in 0..num_queries {
         challenges.push(SC::Challenge::from_usize(
             challenger.sample_bits(log_global_max_height),
@@ -1184,4 +1229,61 @@ where
     let alpha = challenger.sample_algebra_element::<SC::Challenge>();
     let beta = challenger.sample_algebra_element::<SC::Challenge>();
     vec![alpha, beta]
+}
+
+#[cfg(test)]
+mod tests {
+    use p3_challenger::{DuplexChallenger, GrindingChallenger};
+    use p3_field::{Field, PrimeCharacteristicRing};
+    use p3_koala_bear::{KoalaBear, default_koalabear_poseidon2_16};
+
+    use super::{GenerationError, check_pow_witness};
+
+    #[test]
+    fn check_pow_witness_valid_and_zero_canonical() {
+        let mut challenger = DuplexChallenger::<KoalaBear, _, 16, 8>::new(
+            default_koalabear_poseidon2_16(),
+        );
+
+        // Zero difficulty accepts ZERO and rejects non-zero witness.
+        check_pow_witness(&mut challenger, 0, KoalaBear::ZERO).unwrap();
+        assert!(matches!(
+            check_pow_witness(&mut challenger, 0, KoalaBear::ONE),
+            Err(GenerationError::InvalidPowWitness)
+        ));
+
+        // Non-zero difficulty strictly below BF::bits() accepts a valid ground witness
+        // and rejects a perturbed witness.
+        let mut prover = challenger.clone();
+        let witness = prover.grind(3);
+        let mut good_verifier = challenger.clone();
+        check_pow_witness(&mut good_verifier, 3, witness).unwrap();
+
+        let mut bad_verifier = challenger;
+        let bad_witness = witness + KoalaBear::ONE;
+        if !bad_verifier.clone().check_witness(3, bad_witness) {
+            assert!(matches!(
+                check_pow_witness(&mut bad_verifier, 3, bad_witness),
+                Err(GenerationError::InvalidPowWitness)
+            ));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "must be strictly less than base field bit width")]
+    fn check_pow_witness_panics_when_bits_equals_field_bits() {
+        let mut challenger = DuplexChallenger::<KoalaBear, _, 16, 8>::new(
+            default_koalabear_poseidon2_16(),
+        );
+        let _ = check_pow_witness(&mut challenger, KoalaBear::bits(), KoalaBear::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "must be strictly less than base field bit width")]
+    fn check_pow_witness_panics_when_bits_exceeds_field_bits() {
+        let mut challenger = DuplexChallenger::<KoalaBear, _, 16, 8>::new(
+            default_koalabear_poseidon2_16(),
+        );
+        let _ = check_pow_witness(&mut challenger, KoalaBear::bits() + 1, KoalaBear::ZERO);
+    }
 }
